@@ -24,7 +24,7 @@ SOFTWARE.
 
 -- Luau bytecode decompiler. Runtime syntax: Lua 5.1; output syntax: Luau.
 -- MIT License. No native modules, bit library, string.unpack or input execution.
-local D = { version = "0.1.15" }
+local D = { version = "0.1.16" }
 local floor, concat, insert = math.floor, table.concat, table.insert
 local function fail(message)
     -- Bytecode error chunks and file names are untrusted diagnostic text.
@@ -565,7 +565,7 @@ local function unite(a, b)
     b.parent = a; a.captured = a.captured or b.captured; a.parameter = a.parameter or b.parameter
     return a
 end
-local function ir(chunk, p, options)
+local function ir(chunk, p, options, immutableUpvalues)
     -- Reserve conservative costs for quadratic data-flow/lexical passes before
     -- allocating graphs. Actual expression traversal is charged separately.
     spend(options, p.sizecode * p.sizecode + #p.locals * (p.sizecode + p.stack))
@@ -649,7 +649,10 @@ local function ir(chunk, p, options)
                 elseif op == "GETIMPORT" then assign(a, constant(i.d), i)
                 elseif op == "GETUPVAL" or op == "SETUPVAL" then
                     check(bb < p.nups, "upvalue out of range"); local e = { tag = "upvalue", index = bb + 1 }
-                    if op == "GETUPVAL" then assign(a, e, i) else stmt({ kind = "store", lhs = e, expr = read(a) }, i) end
+                    if op == "GETUPVAL" then
+                        e.immutable = immutableUpvalues and immutableUpvalues[e.index]
+                        assign(a, e, i)
+                    else stmt({ kind = "store", lhs = e, expr = read(a) }, i) end
                 elseif op == "CLOSEUPVALS" then stmt({ kind = "close", reg = a }, i)
                 elseif op == "GETTABLE" or op == "SETTABLE" or op == "GETTABLEN" or op == "SETTABLEN" or op == "GETTABLEKS" or op == "SETTABLEKS" or op == "GETUDATAKS" or op == "SETUDATAKS" then
                     local e = { tag = "index", base = read(bb) }
@@ -1036,6 +1039,7 @@ end
 D._normalize, D._structure = normalize, structure
 local function stable(e)
     if e.tag == "literal" then return true end
+    if e.tag == "upvalue" then return e.immutable == true end
     if e.tag == "ref" then local v = root(e.value); return #v.defs == 1 and not v.captured end
     return false
 end
@@ -1065,7 +1069,7 @@ end
 local function effect(e, options, depth)
     depth = (depth or 0) + 1; check(depth <= options.max_expression_depth, "expression nesting limit exceeded"); spend(options)
     if not e then return false end
-    if e.tag == "literal" or e.tag == "ref" then return false end
+    if e.tag == "literal" or e.tag == "ref" or (e.tag == "upvalue" and e.immutable) then return false end
     if e.tag == "unary" and e.op == "not" then return effect(e.a, options, depth) end
     if e.tag == "binary" and (e.op == "and" or e.op == "or") then return effect(e.a, options, depth) or effect(e.b, options, depth) end
     return true
@@ -1085,7 +1089,7 @@ local function evalorder(e, visit, conditionalDepth, options, depth)
     elseif e.tag == "method" then evalorder(e.object, visit, d, options, depth); visit(e, d, "effect")
     elseif e.tag == "table" then for _, p in ipairs(e.entries) do evalorder(p.key, visit, d, options, depth); evalorder(p.value, visit, d, options, depth) end; visit(e, d, "effect")
     elseif e.tag == "closure" then for _, c in ipairs(e.captures) do evalorder(c.expr, visit, d + 1, options, depth) end; visit(e, d, "effect")
-    elseif e.tag ~= "literal" then visit(e, d, "effect") end
+    elseif not stable(e) then visit(e, d, "effect") end
 end
 local function statementorder(s, visit, options)
     if s.lhs and s.lhs.tag == "index" then evalorder(s.lhs.base, visit, nil, options); evalorder(s.lhs.key, visit, nil, options) end
@@ -1241,7 +1245,7 @@ local function optimizeIR(ctx)
                 if not s.removed and not s.synthetic and s.kind == "assign" and #s.outs == 1 then
                     local v = root(s.outs[1]); local e = s.expr
                     if #v.defs == 1 and not v.hold and not v.captured and not v.parameter then
-                        if (e.tag == "literal" or (e.tag == "ref" and stable(e))) and not s.open then
+                        if stable(e) and not s.open then
                             local function replace(x) if x.tag == "ref" and root(x.value) == v then return e end end
                             -- groups() indexes every use site. Revisit only statements
                             -- that can contain this value instead of rescanning the whole
@@ -1431,6 +1435,29 @@ local function boolselect(cond, yes, no, options)
     end
     return { tag = "ifexpr", cond = cond, yes = yes, no = no }
 end
+-- The two expressions have opposite truth values. Only use these rewrites
+-- in conditions: dropping a double negation can expose a non-boolean value.
+local function conditionForms(e, options, depth)
+    depth = (depth or 0) + 1
+    check(depth <= options.max_expression_depth, "expression nesting limit exceeded"); spend(options)
+    if e.tag == "unary" and e.op == "not" then
+        local yes, no, yesCost, noCost = conditionForms(e.a, options, depth)
+        return no, yes, noCost, yesCost
+    end
+    if e.tag == "binary" and (e.op == "and" or e.op == "or") then
+        local a, na, ac, nac = conditionForms(e.a, options, depth)
+        local b, nb, bc, nbc = conditionForms(e.b, options, depth)
+        local yes = binary(e.op, a, b)
+        local cost = ac + bc
+        if nac + nbc < cost + 1 then
+            local opposite = e.op == "and" and "or" or "and"
+            return yes, binary(opposite, na, nb), cost, nac + nbc
+        end
+        return yes, unary("not", yes), cost, cost + 1
+    end
+    local no = negate(e)
+    return e, no, 0, no.tag == "unary" and 1 or 0
+end
 local function optimizeAST(ctx)
     local function visit(block)
         for _, s in ipairs(block.body) do for _, c in ipairs(childblocks(s)) do visit(c) end end
@@ -1447,13 +1474,23 @@ local function optimizeAST(ctx)
                 local yes, no = assignone(s.yes), assignone(s.no)
                 if ctx.options.expression_if ~= false and yes and no and root(yes.outs[1]) == root(no.outs[1]) then
                     s = { kind = "assign", outs = yes.outs, expr = boolselect(s.cond, yes.expr, no.expr, ctx.options), pc = s.pc }
-                elseif ctx.options.expression_if ~= false and yes and #s.no.body == 0 then
+                elseif yes and #s.no.body == 0 then
                     local prev = out[#out]
-                    if prev and prev.kind == "assign" and #prev.outs == 1 and root(prev.outs[1]) == root(yes.outs[1]) and prev.expr.tag == "literal" and not root(prev.outs[1]).captured and not root(prev.outs[1]).hold then
+                    local target = root(yes.outs[1])
+                    if prev and prev.kind == "assign" and #prev.outs == 1 and root(prev.outs[1]) == target
+                        and not target.captured and not target.hold then
                         local used = false
-                        local function readsPrevious(e) if e.tag == "ref" and root(e.value) == root(prev.outs[1]) then used = true end end
-                        walk(s.cond, readsPrevious, ctx.options); walk(yes.expr, readsPrevious, ctx.options)
-                        if not used then out[#out] = nil; s = { kind = "assign", outs = yes.outs, expr = boolselect(s.cond, yes.expr, prev.expr, ctx.options), pc = s.pc } end
+                        local function readsPrevious(e) if e.tag == "ref" and root(e.value) == target then used = true end end
+                        walk(yes.expr, readsPrevious, ctx.options)
+                        local inverted = s.cond.tag == "unary" and s.cond.op == "not"
+                        local test = inverted and s.cond.a or s.cond
+                        if not used and test.tag == "ref" and root(test.value) == target then
+                            out[#out] = nil
+                            s = { kind = "assign", outs = yes.outs, expr = binary(inverted and "or" or "and", prev.expr, yes.expr), pc = s.pc }
+                        elseif not used and ctx.options.expression_if ~= false and prev.expr.tag == "literal" then
+                            walk(s.cond, readsPrevious, ctx.options)
+                            if not used then out[#out] = nil; s = { kind = "assign", outs = yes.outs, expr = boolselect(s.cond, yes.expr, prev.expr, ctx.options), pc = s.pc } end
+                        end
                     end
                 end
             elseif s.kind == "fornum" then
@@ -1553,6 +1590,29 @@ local function optimizeAST(ctx)
         end
     end
     trimTail(ctx.ast)
+    -- A failed guard at the end of a function returns zero values. Lift
+    -- nested decisions out one level at a time before planning local scopes.
+    local body = ctx.ast.body
+    while true do
+        local guard = body[#body]
+        if not guard or guard.kind ~= "if" or #guard.no.body > 0 then break end
+        local guarded = guard.yes.body
+        if #guarded == 0 or guarded[#guarded].kind ~= "if" then break end
+        local earlyReturn = { kind = "block", body = { { kind = "return", args = {} } } }
+        body[#body] = { kind = "if", cond = negate(guard.cond), yes = earlyReturn, no = guard.no }
+        for _, statement in ipairs(guarded) do body[#body + 1] = statement end
+    end
+    astwalk(ctx.ast, function(s)
+        if s.cond then
+            local yes, no = conditionForms(s.cond, ctx.options)
+            -- Put a chain of tests on the elseif side when its other arm
+            -- contains the case body. Scope placement still runs afterwards.
+            if s.kind == "if" and #s.yes.body == 1 and s.yes.body[1].kind == "if" and
+                #s.no.body > 0 and not (#s.no.body == 1 and s.no.body[1].kind == "if") then
+                s.cond, s.yes, s.no = no, s.no, s.yes
+            else s.cond = yes end
+        end
+    end, ctx.options)
 end
 -- Names are evidence, not descriptions of the value stored in a register.
 -- Associate debug-local intervals with reaching definitions before optimization;
@@ -1770,7 +1830,8 @@ expression = function(e, ctx, level, parent, tail, depth)
     elseif e.tag == "index" then text = prefix(e.base) .. (identifier(e.field) and ("." .. e.field) or ("[" .. render(e.key) .. "]")); prec = 9
     elseif e.tag == "binary" then
         prec = precedence[e.op]; local right = e.op == "^" or e.op == ".."
-        text = concat({ render(e.a, prec + (right and 1 or 0)), " ", e.op, " ", render(e.b, prec + (right and 0 or 1)) })
+        local associative = e.op == "and" or e.op == "or"
+        text = concat({ render(e.a, prec + (right and 1 or 0)), " ", e.op, " ", render(e.b, prec + ((right or associative) and 0 or 1)) })
     elseif e.tag == "unary" then
         prec = 7; local s = render(e.a, prec)
         if e.op == "-" and s:sub(1, 1) == "-" then s = "(" .. s .. ")" end
@@ -1814,9 +1875,16 @@ expression = function(e, ctx, level, parent, tail, depth)
             text = #parts == 0 and "{}" or ("{ " .. content .. " }")
         end
     elseif e.tag == "closure" then
-        local names = {}
-        for j, cap in ipairs(e.captures) do names[j] = render(cap.expr); check(identifier(names[j]), "capture is not a lexical binding") end
-        local child = buildFunction(ctx.chunk, ctx.chunk.protos[e.child + 1], ctx.options, names, (ctx.depth or 0) + 1)
+        local proto = ctx.chunk.protos[e.child + 1]
+        local names, immutable = {}, {}
+        for j, cap in ipairs(e.captures) do
+            names[j] = render(cap.expr); check(identifier(names[j]), "capture is not a lexical binding")
+            if not proto.writtenUpvalues[j] then
+                immutable[j] = (cap.kind == 0 and stable(cap.expr)) or
+                    (cap.kind == 2 and ctx.immutableUpvalues[cap.expr.index])
+            end
+        end
+        local child = buildFunction(ctx.chunk, proto, ctx.options, names, (ctx.depth or 0) + 1, immutable)
         local params = {}; for j, v in ipairs(child.params) do params[j] = root(v).name end
         if child.proto.vararg == 1 then params[#params + 1] = "..." end
         local body = renderBlock(child.ast, child, level + 1)
@@ -1918,11 +1986,12 @@ renderBlock = function(block, ctx, level)
     end
     return concat(out)
 end
-buildFunction = function(chunk, p, options, upnames, depth)
+buildFunction = function(chunk, p, options, upnames, depth, immutableUpvalues)
     check(depth <= (options.max_depth or 200), "closure nesting limit exceeded")
     options._state.functions = options._state.functions + 1
     check(options._state.functions <= (options.max_function_expansions or 100000), "closure expansion limit exceeded")
-    local ctx = ir(chunk, p, options); ctx.depth, ctx.indent = depth, options.indent or "    "
+    local ctx = ir(chunk, p, options, immutableUpvalues); ctx.depth, ctx.indent = depth, options.indent or "    "
+    ctx.immutableUpvalues = immutableUpvalues or {}
     recoverNames(ctx); normalize(ctx); optimizeIR(ctx); simplifyGraph(ctx); structure(ctx); optimizeAST(ctx)
     allocateNames(ctx, upnames); planLocals(ctx)
     return ctx
@@ -1942,9 +2011,18 @@ function D.decompile(data, options)
     -- A local in a parent function must not capture an actual global referenced
     -- only in a nested function. Reserve real names across the entire chunk.
     for _, p in ipairs(chunk.protos) do
+        -- Children precede parents in the bytecode. A nested writer can
+        -- change an upvalue in a sibling through a forwarded capture.
+        p.writtenUpvalues = {}
         if identifier(p.debugname) then state.reserved[p.debugname] = true end
         for _, i in ipairs(p.instructions) do
-            if i.op == "GETGLOBAL" or i.op == "SETGLOBAL" then
+            if i.op == "SETUPVAL" then p.writtenUpvalues[i.b + 1] = true
+            elseif i.captures then
+                local writes = chunk.protos[i.child + 1].writtenUpvalues
+                for j, cap in ipairs(i.captures) do
+                    if cap.kind == 2 and writes[j] then p.writtenUpvalues[cap.index + 1] = true end
+                end
+            elseif i.op == "GETGLOBAL" or i.op == "SETGLOBAL" then
                 local k = p.constants[i.aux]
                 if k and k.tag == 3 then
                     if identifier(k.value) then reserveGlobal(k.value) else reserveGlobal("getfenv") end

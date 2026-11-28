@@ -3,7 +3,7 @@
 <p align="center">Luau Bytecode → 结构化 Luau 源码</p>
 
 <p align="center">
-  <a href="decompiler.lua"><img src="https://img.shields.io/badge/Version-0.1.16-94a3b8?style=flat-square&amp;labelColor=161b22" alt="Version 0.1.16"></a>
+  <a href="decompiler.lua"><img src="https://img.shields.io/badge/Version-0.1.19-94a3b8?style=flat-square&amp;labelColor=161b22" alt="Version 0.1.19"></a>
   <a href="https://www.lua.org/manual/5.1/"><img src="https://img.shields.io/badge/Lua-5.1-818cf8?style=flat-square&amp;logo=lua&amp;logoColor=white&amp;labelColor=161b22" alt="Written in Lua 5.1"></a>
   <a href="https://luau.org/"><img src="https://img.shields.io/badge/Output-Luau-38bdf8?style=flat-square&amp;labelColor=161b22" alt="Output Luau"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34d399?style=flat-square&amp;labelColor=161b22" alt="License MIT"></a>
@@ -20,7 +20,9 @@
 
 **Lua 5.1 / Luau · 各自单文件 · 无第三方依赖。** 还原控制流、闭包、上值与多返回值，不执行输入字节码；支持 Luau 类形状常量，并在非类运行时中降级为可执行表结构。
 
-0.1.16 将并列判断整理成 `elseif`，在函数末尾用提前返回展开嵌套判断。短路赋值可以直接输出为 `and` 或 `or`，回调也会直接引用能确认只读的外层变量。
+0.1.19 改进了带提前返回的分支。多个分支跳到同一段后续代码时，如果其他路径都已返回，这段代码可以放在条件判断之后，只输出一次。长条件里的 `and`、`or` 即使嵌套在括号内也会按逻辑项换行。
+
+直接写入全局的函数可还原成 `function Name(...)`。泛型循环中未使用且缺少调试名的首个变量可显示为 `_`。冒号调用也支持参数内联，例如只用一次的 `TweenInfo.new(...)` 和属性表可以直接写进 `:Create(...)`。
 
 表初始化支持将安全的连续数字键赋值合并为数组字面量，以及闭包值捕获、嵌套表与函数参数内联，并保留字符串、数字和布尔键的区别。重叠索引和多返回值后续写入会保留必要的独立语句，避免改变覆盖顺序或丢失返回值。
 

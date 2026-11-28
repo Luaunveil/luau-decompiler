@@ -24,7 +24,7 @@ SOFTWARE.
 
 -- Luau bytecode decompiler. Runtime syntax: Lua 5.1; output syntax: Luau.
 -- MIT License. No native modules, bit library, string.unpack or input execution.
-local D = { version = "0.1.16" }
+local D = { version = "0.1.19" }
 local floor, concat, insert = math.floor, table.concat, table.insert
 local function fail(message)
     -- Bytecode error chunks and file names are untrusted diagnostic text.
@@ -563,6 +563,7 @@ local function unite(a, b)
     a, b = root(a), root(b); if a == b then return a end
     if a.id > b.id then a, b = b, a end
     b.parent = a; a.captured = a.captured or b.captured; a.parameter = a.parameter or b.parameter
+    a.writtenByClosure = a.writtenByClosure or b.writtenByClosure
     return a
 end
 local function ir(chunk, p, options, immutableUpvalues)
@@ -757,9 +758,11 @@ local function ir(chunk, p, options, immutableUpvalues)
     end
     -- REF captures remain a shared cell until CLOSEUPVALS on every CFG path.
     for _, closure in ipairs(ctx.closures) do
-        for _, cap in ipairs(closure.captures) do
+        local writes = chunk.protos[closure.child + 1].writtenUpvalues
+        for index, cap in ipairs(closure.captures) do
             if cap.kind == 1 then
                 local v = cap.expr.value; root(v).captured = true
+                if writes[index] then root(v).writtenByClosure = true end
                 local queue, seen = { { b = cap.block, pc = cap.pc } }, {}; local q = 1
                 while q <= #queue do
                     local item = queue[q]; q = q + 1; local b, stop = item.b, false; spend(options, #b.stmts + 1)
@@ -860,6 +863,7 @@ local function normalize(ctx)
                 if #v.defs == 1 and v.defs[1].stmt and v.defs[1].stmt.method then
                     local method = v.defs[1].stmt
                     check(#e.args >= 1, "method call has no receiver argument")
+                    method.expr.lateLookup = method.block == s.block and ctx.proto.bypc[method.pc].next == s.pc
                     e.fn = method.expr; table.remove(e.args, 1); method.removed, method.self.removed = true, true
                 end
             end
@@ -963,6 +967,34 @@ local function structure(ctx)
     end
     local generated = 0
     local function newblock() return { kind = "block", body = {} } end
+    -- An early return can put the global postdominator at function exit.
+    -- Use the later successor as a local join only if every earlier path
+    -- reaches it or returns. Do not cross a containing region or a loop.
+    local function forwardJoin(branch, join, stop, loop)
+        local first, follow = branch.yes, branch.no
+        if first.pc > follow.pc then first, follow = follow, first end
+        if first.pc <= branch.pc or first == follow or follow.pc >= join.pc or #follow.preds < 2
+            or (stop and follow.pc >= stop.pc) or (loop and follow.pc >= loop.after.pc) then return join end
+        local pending, seen, reached = { first }, { [first] = true }, false
+        while #pending > 0 do
+            local b = table.remove(pending)
+            spend(ctx.options)
+            if loops[b] or reserved[b] or (loop and (b == loop.after or b == loop.continue)) then return join end
+            local term = b.term
+            if not term or (term.kind ~= "branch" and term.kind ~= "jump" and term.kind ~= "return") then return join end
+            if term.kind ~= "return" then
+                for _, nextBlock in ipairs(b.succ) do
+                    if nextBlock == follow then reached = true
+                    elseif nextBlock.pc <= b.pc or nextBlock.pc >= follow.pc then return join
+                    elseif not seen[nextBlock] then
+                        seen[nextBlock] = true
+                        pending[#pending + 1] = nextBlock
+                    end
+                end
+            end
+        end
+        return reached and follow or join
+    end
     local emit
     emit = function(start, stop, loop, depth, suppress)
         depth = depth or 0
@@ -1021,6 +1053,7 @@ local function structure(ctx)
                         -- A containing region's boundary must not be consumed by a child region.
                         if stop and join ~= stop and stop.pc > current.pc and join.pc > stop.pc then join = stop end
                         if join == current then join = stop or g.exit end
+                        join = forwardJoin(t, join, stop, loop)
                         local yes = t.yes == join and newblock() or emit(t.yes, join, loop, depth + 1)
                         local no = t.no == join and newblock() or emit(t.no, join, loop, depth + 1)
                         if #yes.body == 0 then add({ kind = "if", cond = negate(t.cond), yes = no, no = yes })
@@ -1086,10 +1119,21 @@ local function evalorder(e, visit, conditionalDepth, options, depth)
     elseif e.tag == "unary" then evalorder(e.a, visit, d, options, depth); if e.op ~= "not" then visit(e, d, "effect") end
     elseif e.tag == "index" then evalorder(e.base, visit, d, options, depth); evalorder(e.key, visit, d, options, depth); visit(e, d, "effect")
     elseif e.tag == "call" then evalorder(e.fn, visit, d, options, depth); for _, a in ipairs(e.args) do evalorder(a, visit, d, options, depth) end; visit(e, d, "effect")
-    elseif e.tag == "method" then evalorder(e.object, visit, d, options, depth); visit(e, d, "effect")
+    elseif e.tag == "method" then
+        -- Luau computes the receiver expression, evaluates the arguments,
+        -- then performs NAMECALL immediately before CALL. The call's effect
+        -- covers lookup as well. A bare local can be read directly at NAMECALL.
+        if e.object.tag == "ref" then visit(e.object, d, e.lateLookup and "lateReceiver" or "receiver")
+        else evalorder(e.object, visit, d, options, depth) end
+        if not e.lateLookup then visit(e, d, "effect") end
     elseif e.tag == "table" then for _, p in ipairs(e.entries) do evalorder(p.key, visit, d, options, depth); evalorder(p.value, visit, d, options, depth) end; visit(e, d, "effect")
     elseif e.tag == "closure" then for _, c in ipairs(e.captures) do evalorder(c.expr, visit, d + 1, options, depth) end; visit(e, d, "effect")
     elseif not stable(e) then visit(e, d, "effect") end
+end
+local function orderBarrier(e, kind)
+    -- An earlier operand may observe a shared cell before a later call
+    -- mutates it. Keep that snapshot even if the read itself has no effect.
+    return kind == "effect" or (kind ~= "lateReceiver" and e.tag == "ref" and root(e.value).writtenByClosure)
 end
 local function statementorder(s, visit, options)
     if s.lhs and s.lhs.tag == "index" then evalorder(s.lhs.base, visit, nil, options); evalorder(s.lhs.key, visit, nil, options) end
@@ -1222,7 +1266,7 @@ local function foldNestedTables(ctx, block)
                             if x.tag == "ref" and root(x.value) == v then
                                 found = true
                                 if before or conditionalDepth > 0 then safe = false end
-                            elseif not found and kind == "effect" then before = true end
+                            elseif not found and orderBarrier(x, kind) then before = true end
                         end, ctx.options)
                         if safe and found then
                             visitstatement(following, function(x) if x.tag == "ref" and root(x.value) == v then return s.expr end end, ctx.options)
@@ -1303,9 +1347,17 @@ local function optimizeIR(ctx)
                                     if x.tag == "ref" and root(x.value) == v then
                                         found = true
                                         if (before and not delayable) or (conditionalDepth > 0 and effect(e, ctx.options)) then safe = false end
-                                    elseif not found and kind == "effect" then before = true end
+                                        -- Substituting a writable bare local for a saved
+                                        -- receiver would let an argument replace the object.
+                                        if (kind == "receiver" or kind == "lateReceiver") and
+                                            e.tag == "ref" and root(e.value).writtenByClosure then safe = false end
+                                    elseif not found and orderBarrier(x, kind) then before = true end
                                 end, ctx.options)
-                                if e.tag == "closure" and ctx.chunk.protos[e.child + 1].debugname then safe = false end
+                                if e.tag == "closure" then
+                                    local name = ctx.chunk.protos[e.child + 1].debugname
+                                    if name and not (target.kind == "store" and target.lhs.tag == "global" and target.lhs.name == name
+                                        and target.expr.tag == "ref" and root(target.expr.value) == v) then safe = false end
+                                end
                                 if safe and found then
                                     visitstatement(target, function(x) if x.tag == "ref" and root(x.value) == v then return e end end, ctx.options)
                                     s.removed, s.movedTo, changed = true, target, true
@@ -1347,10 +1399,12 @@ local function simplifyGraph(ctx)
             if t and t.kind == "branch" then
                 t.yes, t.no = forward(t.yes), forward(t.no)
                 local y, n = t.yes.term, t.no.term
-                if n and n.kind == "branch" and empty(t.no) and t.no.pc > b.pc then
+                -- Keep shared tests at their own block so another incoming
+                -- path does not need a second copy of the same condition.
+                if n and n.kind == "branch" and #t.no.preds == 1 and empty(t.no) and t.no.pc > b.pc then
                     if n.yes == t.yes then t.cond, t.no = binary("or", t.cond, n.cond), n.no; changed = true
                     elseif n.no == t.yes then t.cond, t.no = binary("or", t.cond, negate(n.cond)), n.yes; changed = true end
-                elseif y and y.kind == "branch" and empty(t.yes) and t.yes.pc > b.pc then
+                elseif y and y.kind == "branch" and #t.yes.preds == 1 and empty(t.yes) and t.yes.pc > b.pc then
                     if y.no == t.no then t.cond, t.yes = binary("and", t.cond, y.cond), y.yes; changed = true
                     elseif y.yes == t.no then t.cond, t.yes = binary("and", t.cond, negate(y.cond)), y.no; changed = true end
                 end
@@ -1447,6 +1501,14 @@ local function conditionForms(e, options, depth)
     if e.tag == "binary" and (e.op == "and" or e.op == "or") then
         local a, na, ac, nac = conditionForms(e.a, options, depth)
         local b, nb, bc, nbc = conditionForms(e.b, options, depth)
+        local identity = e.op == "and" and "true" or "false"
+        if a.tag == "literal" then
+            if a.text == identity then return b, nb, bc, nbc end
+            if a.text == "true" or a.text == "false" then return a, na, ac, nac end
+        end
+        -- A right-hand identity can be dropped in a truth test. Keep a
+        -- right-hand absorbing value: the left operand still has to run.
+        if b.tag == "literal" and b.text == identity then return a, na, ac, nac end
         local yes = binary(e.op, a, b)
         local cost = ac + bc
         if nac + nbc < cost + 1 then
@@ -1680,7 +1742,13 @@ local function allocateNames(ctx, upnames)
             local name = ctx.chunk.protos[s.expr.child + 1].debugname
             if #v.defs == 1 and identifier(name) then functionNames[v] = name end
         end
-        activate(s.binding); for _, v in ipairs(s.bindings or {}) do activate(v) end
+        activate(s.binding)
+        for j, v in ipairs(s.bindings or {}) do
+            if j == 1 and #s.bindings > 1 then
+                local key = root(v)
+                if not active[key] then active[key] = "unusedKey" end
+            else activate(v) end
+        end
     end, ctx.options)
     for _, v in ipairs(ctx.values) do
         local r = root(v)
@@ -1699,6 +1767,7 @@ local function allocateNames(ctx, upnames)
         -- Conflicting, invalid or unavailable names get local_X, never suffixes
         -- such as player2, lowercased names or semantic guesses.
         if count == 1 and not used[recovered] then r.name = recovered
+        elseif count == 0 and active[r] == "unusedKey" and not ctx.options._state.reserved["_"] then r.name = "_"
         else r.name = anonymousName(ctx.options._state) end
         used[r.name] = true
     end
@@ -1842,7 +1911,13 @@ expression = function(e, ctx, level, parent, tail, depth)
         local args = {}; for j, v in ipairs(e.args) do args[j] = render(v, 0, j == #e.args) end
         if e.fn.tag == "method" then
             check(identifier(e.fn.name), "nonidentifier NAMECALL cannot be emitted without changing __namecall semantics")
-            text = prefix(e.fn.object) .. ":" .. e.fn.name .. "(" .. concat(args, ", ") .. ")"
+            local head = prefix(e.fn.object) .. ":" .. e.fn.name .. "("
+            text = head .. concat(args, ", ") .. ")"
+            if #args > 1 and #text + level * #ctx.indent > 120 and not text:find("\n", 1, true) then
+                local indent = string.rep(ctx.indent, level)
+                local nextLine = "\n" .. indent .. ctx.indent
+                text = head .. nextLine .. concat(args, "," .. nextLine) .. "\n" .. indent .. ")"
+            end
         else text = prefix(e.fn) .. "(" .. concat(args, ", ") .. ")" end
         prec = 9; if tail and e.single then text, prec = "(" .. text .. ")", 10 end
     elseif e.tag == "vararg" then text = tail and e.single and "(...)" or "..."
@@ -1909,6 +1984,41 @@ renderBlock = function(block, ctx, level)
     end
     local function concat(parts, sep) return join(ctx.options, parts, sep) end
     local function expr(e, tail) return expression(e, ctx, level, 0, tail) end
+    local function conditionLine(keyword, cond, suffix)
+        local parts = {}
+        local function collect(e, depth, parent, indent)
+            if e.tag == "binary" and (e.op == "and" or e.op == "or") then
+                local prec, first = precedence[e.op], #parts + 1
+                check(depth <= ctx.options.max_expression_depth, "expression nesting limit exceeded"); spend(ctx.options)
+                if parent > 0 and prec ~= parent then indent = indent + 1 end
+                collect(e.a, depth + 1, prec, indent)
+                local right = #parts + 1
+                collect(e.b, depth + 1, prec, indent)
+                parts[right].op, parts[right].indent = e.op, indent
+                if prec < parent then
+                    parts[first].text = "(" .. parts[first].text
+                    parts[#parts].text = parts[#parts].text .. ")"
+                end
+            elseif e.tag == "unary" and e.op == "not" then
+                local first = #parts + 1
+                check(depth <= ctx.options.max_expression_depth, "expression nesting limit exceeded"); spend(ctx.options)
+                collect(e.a, depth + 1, 7, indent)
+                parts[first].text = "not " .. parts[first].text
+            else parts[#parts + 1] = { text = expression(e, ctx, level, parent, false, depth - 1) } end
+        end
+        collect(cond, 1, 0, 1)
+        local current, wrapped = keyword .. " " .. parts[1].text, false
+        for j = 2, #parts do
+            local part = parts[j]
+            local term = part.op .. " " .. part.text
+            if #ind + #current + 1 + #term + #suffix > 120 then
+                line(current)
+                current, wrapped = string.rep(ctx.indent, part.indent) .. term, true
+            else current = current .. " " .. term end
+        end
+        if wrapped and suffix ~= "" then line(current); line(suffix:sub(2))
+        else line(current .. suffix) end
+    end
     local function names(values) local a = {}; for j, v in ipairs(values) do a[j] = root(v).name end; return concat(a, ", ") end
     local function declarations(values)
         for i = 1, #values, 20 do local a = {}; for j = i, math.min(i + 19, #values) do a[#a + 1] = values[j] end; line("local " .. names(a)) end
@@ -1924,7 +2034,10 @@ renderBlock = function(block, ctx, level)
             local rhs = expr(s.expr, false)
             if s.localouts and #s.outs == 1 and s.expr.tag == "closure" then line("local function " .. root(s.outs[1]).name .. rhs:sub(9))
             else line((s.localouts and "local " or "") .. names(s.outs) .. " = " .. rhs) end
-        elseif s.kind == "store" then line(expr(s.lhs) .. " = " .. expr(s.expr, false))
+        elseif s.kind == "store" then
+            if s.expr.tag == "closure" and s.lhs.tag == "global" and identifier(s.lhs.name) then
+                line("function " .. s.lhs.name .. expr(s.expr):sub(9))
+            else line(expr(s.lhs) .. " = " .. expr(s.expr, false)) end
         elseif s.kind == "call" then line(expr(s.expr))
         elseif s.kind == "return" then
             if not (index == #block.body and block == ctx.ast and #s.args == 0) then
@@ -1935,7 +2048,7 @@ renderBlock = function(block, ctx, level)
         elseif s.kind == "if" then
             local current, initial = s, true
             while true do
-                line((initial and "if " or "elseif ") .. expr(current.cond) .. " then")
+                conditionLine(initial and "if" or "elseif", current.cond, " then")
                 append(renderBlock(current.yes, ctx, level + 1))
                 if #current.no.body == 1 and current.no.body[1].kind == "if" and #(current.no.body[1].predeclare or {}) == 0 then current, initial = current.no.body[1], false
                 else
@@ -1944,8 +2057,8 @@ renderBlock = function(block, ctx, level)
                 end
             end
         elseif s.kind == "do" then line("do"); append(renderBlock(s.body, ctx, level + 1)); line("end")
-        elseif s.kind == "while" then line("while " .. expr(s.cond) .. " do"); append(renderBlock(s.body, ctx, level + 1)); line("end")
-        elseif s.kind == "repeat" then line("repeat"); append(renderBlock(s.body, ctx, level + 1)); line("until " .. expr(s.cond))
+        elseif s.kind == "while" then conditionLine("while", s.cond, " do"); append(renderBlock(s.body, ctx, level + 1)); line("end")
+        elseif s.kind == "repeat" then line("repeat"); append(renderBlock(s.body, ctx, level + 1)); conditionLine("until", s.cond, "")
         elseif s.kind == "fornum" then
             local step = s.step.tag == "literal" and s.step.text == "1" and "" or (", " .. expr(s.step))
             line("for " .. s.binding.name .. " = " .. expr(s.initial) .. ", " .. expr(s.limit) .. step .. " do")
